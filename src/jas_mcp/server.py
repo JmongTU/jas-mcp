@@ -3,16 +3,22 @@
 원칙: 도구는 '조회'만 한다. LLM 은 추천만 하고, 최종 확정은 항상 관리자 승인.
 """
 
+import hmac
+import logging
 from typing import Annotated
 
 import anyio.to_thread
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from jas_mcp import db, queries
+from jas_mcp.config import Settings
+from jas_mcp.recommend import Recommender
+
+log = logging.getLogger(__name__)
 
 # 회의록 7회차 기준: 유사도 0.2 미만은 '참고'로만 표시
 SIMILARITY_REFERENCE_THRESHOLD = 0.2
@@ -84,6 +90,46 @@ def find_similar_words(keyword: KoName, limit: Annotated[int, Field(ge=1, le=20)
         SimilarWord(**row, reference_only=row["score"] < SIMILARITY_REFERENCE_THRESHOLD)
         for row in rows
     ]
+
+
+class RecommendRequest(BaseModel):
+    koName: KoName
+
+
+_recommender: Recommender | None = None
+_recommend_api_token: str | None = None
+
+
+def setup_recommender(settings: Settings) -> None:
+    global _recommender, _recommend_api_token
+    _recommender = Recommender(
+        settings.mcp_server_url or mcp,
+        model=settings.claude_model,
+        effort=settings.claude_effort,
+        deadline_sec=settings.recommend_deadline_sec,
+    )
+    _recommend_api_token = settings.recommend_api_token
+    if _recommend_api_token is None:
+        log.warning("RECOMMEND_API_TOKEN 이 없어 /recommend 를 인증 없이 엽니다. 내부망에서만 쓰세요.")
+
+
+@mcp.custom_route("/recommend", methods=["POST"], include_in_schema=False)
+async def recommend(request: Request) -> JSONResponse:
+    """BE 가 호출하는 AI 추천 API. 성공·실패 모두 200 으로 응답하고 status 로 구분한다."""
+    if _recommender is None:
+        return JSONResponse({"message": "추천 기능이 초기화되지 않았습니다."}, status_code=503)
+    if _recommend_api_token is not None and not hmac.compare_digest(
+        request.headers.get("X-Internal-Token", ""), _recommend_api_token
+    ):
+        return JSONResponse({"message": "인증 실패"}, status_code=401)
+
+    try:
+        body = RecommendRequest.model_validate_json(await request.body())
+    except ValidationError as e:
+        return JSONResponse({"message": "요청 형식이 올바르지 않습니다.", "errors": e.errors(include_url=False)}, status_code=400)
+
+    result = await _recommender.recommend(body.koName)
+    return JSONResponse(result.model_dump(mode="json"))
 
 
 @mcp.custom_route("/health", methods=["GET"], include_in_schema=False)
