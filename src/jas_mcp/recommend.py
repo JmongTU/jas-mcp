@@ -1,43 +1,64 @@
-"""AI 추천 (MCP 호스트).
+"""AI 추천 (Claude Code CLI 호출).
 
-Claude API 를 호출하고, Claude 가 요청한 도구는 MCP 클라이언트로 이 서버(또는 MCP_SERVER_URL)에서 실행한다.
+추천 1건마다 `claude -p` 를 하위 프로세스로 실행한다. 도구 호출 반복은 Claude Code 가 처리하고,
+Claude Code 는 --mcp-config 로 이 서버의 MCP 엔드포인트(/mcp)에 붙어 표준 단어 도구 3종만 쓴다.
+응답 형식은 --json-schema 로 강제하고(결과는 structured_output), 서버가 규칙을 한 번 더 검증한다.
 
-외부(Claude API)로 나가는 데이터는 신청 한글명과 도구가 조회한 표준 단어 목록뿐이다.
-사용자 정보·업무 데이터는 보내지 않는다.
+인증 (CLAUDE_AUTH)
+  api_key      : --bare 로 실행. ANTHROPIC_API_KEY 만 사용 (OAuth · 구독 로그인은 읽지 않음). 운영 · 팀 서버용
+  subscription : --bare 없이 실행해 이 PC 에 로그인된 Claude 구독을 사용.
+                 Anthropic 약관상 구독은 본인의 Claude Code 사용용이므로 **본인 PC 개발 · 테스트 전용**.
+                 다른 사용자(신청자 · 관리자)가 쓰는 서버에서는 쓰지 않는다.
+
+외부(Claude API)로 나가는 데이터는 신청 한글명, 도구가 조회한 표준 단어 목록, 추천 전용 시스템 프롬프트뿐이다.
+기본 도구(Bash · 파일 읽기 등)는 --tools "" 로 모두 끄고, 빈 임시 폴더에서 실행한다.
+
+추천은 신청 초안의 기본값으로만 쓰인다. 신청자가 제출하고 관리자가 승인해야 자체 표준으로 등록된다.
+근거 사전은 공통 표준(기후부 · 환경공단 · 행정안전부 · 2차) · 자체 표준, 약어 중복 판정은 자체 표준만 본다. (queries.py)
+자체 표준은 요청한 프로젝트 것만 본다. CLI 의 MCP 설정에 프로젝트 헤더(X-Project-Id)를 넣어 도구가 그 프로젝트로 조회하게 한다.
 """
 
 import json
 import logging
+import os
+import tempfile
 import time
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any, Literal
 
-import anthropic
 import anyio
-from mcp import Client
-from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, Field, ValidationError
 
 log = logging.getLogger(__name__)
 
-# 한 번의 추천에서 Claude 가 도구를 부를 수 있는 최대 왕복 횟수
-MAX_TOOL_ROUNDS = 6
+# Claude Code 가 한 번의 추천에서 쓸 수 있는 최대 턴 수 (도구 호출 무한 반복 방지)
+MAX_TURNS = 6
 # 형식/규칙 위반 시 재시도 횟수 (회의록: 1회)
 MAX_RETRIES = 1
+# MCP 서버 이름. Claude Code 에서 도구 이름은 mcp__{이름}__{도구} 가 된다
+MCP_SERVER_NAME = "jas"
+TOOL_NAMES = ["find_existing_words", "check_abbr_duplicate", "find_similar_words"]
+# MCP 도구가 조회할 프로젝트를 알려주는 헤더 (server.py 의 도구가 읽는다)
+PROJECT_HEADER = "X-Project-Id"
 
 SYSTEM_PROMPT = """\
 당신은 통합 데이터 표준사전의 표준 단어·용어 추천 도우미입니다.
-사용자가 한글명을 주면 영문명과 영문 약어를 하나 추천합니다.
+사용자가 한글명을 주면 영문명과 영문 약어를 하나 추천합니다. 추천은 신청 초안에만 쓰이고, 최종 확정은 관리자가 승인합니다.
+
+참고 사전은 우선순위 순으로 MCEE(기후부 표준), KECO(환경공단 표준), MOIS(행정안전부 공통표준), HWIS2(2차 표준), JAS(프로젝트 자체 표준)입니다.
+도구 결과의 sources 는 그 단어·약어를 쓰는 사전입니다.
 
 규칙:
 1. 먼저 find_existing_words 로 한글명을 구성하는 기존 표준 단어를 확인합니다. 기존 단어의 약어를 조합할 수 있으면 반드시 그 조합을 씁니다. (예: 고객(CUST) + 번호(NO) → CUST_NO)
-2. 기존 단어로 표현할 수 없는 부분만 새 약어를 만듭니다. 새 약어를 만들었으면 check_abbr_duplicate 로 중복이 아닌지 확인하고, 중복이면 다른 약어를 만듭니다.
-3. 약어는 영문 대문자로 시작하고 영문 대문자, 숫자, 밑줄(_)만 씁니다.
-4. basedOn 에는 근거로 쓴 기존 표준 단어의 약어만 넣습니다. 새로 만든 약어는 넣지 않습니다.
-5. reason 은 한국어 한두 문장으로 어떤 기존 단어를 근거로 했는지 설명합니다.
+2. 같은 단어가 사전마다 다른 약어로 나오면 우선순위가 높은 사전의 약어를 씁니다.
+3. 기존 단어로 표현할 수 없는 부분만 새 약어를 만듭니다. 새 약어를 만들었으면 check_abbr_duplicate 로 확인합니다. duplicated 가 true 이거나 public_usage 에 뜻이 다른 단어가 있으면 다른 약어를 만듭니다.
+4. 약어는 영문 대문자로 시작하고 영문 대문자, 숫자, 밑줄(_)만 씁니다.
+5. basedOn 에는 근거로 쓴 기존 표준 단어의 약어만 넣습니다. 새로 만든 약어는 넣지 않습니다.
+6. reason 은 한국어 한두 문장으로 어느 사전의 어떤 단어를 근거로 했는지 설명합니다. (예: 행정안전부 '고객(CUST)' + 행정안전부 '번호(NO)' 조합)
 """
 
-# Claude 응답 형식 (output_config.format 으로 강제)
+# 응답 형식 (--json-schema 로 강제)
 RECOMMENDATION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -52,6 +73,12 @@ RECOMMENDATION_SCHEMA: dict[str, Any] = {
 }
 
 FailReason = Literal["TIMEOUT", "INVALID_RESPONSE", "REFUSED", "API_ERROR"]
+AuthMode = Literal["api_key", "subscription"]
+
+# (args, env, cwd) → (exit code, stdout, stderr). 테스트에서는 가짜 실행기로 바꾼다
+CliRunner = Callable[[list[str], dict[str, str], str], Awaitable[tuple[int, str, str]]]
+# (약어, 프로젝트 ID) → 그 약어를 쓰는 표준 단어 목록 (규칙 검증용, DB 조회)
+AbbrLookup = Callable[[str, int], Awaitable[list[dict[str, Any]]]]
 
 
 class Recommendation(BaseModel):
@@ -63,13 +90,15 @@ class Recommendation(BaseModel):
 
 
 class RecommendMeta(BaseModel):
-    """BE 호출 로그 테이블에 남길 정보."""
+    """BE 호출 로그 테이블(t_rcmd_log.meta_json)에 남길 정보."""
 
     model: str
+    auth: AuthMode
     attempts: int
-    toolCalls: list[str]
+    numTurns: int
     inputTokens: int
     outputTokens: int
+    costUsd: float
     elapsedMs: int
 
 
@@ -95,171 +124,173 @@ class _RuleViolation(Exception):
 @dataclass
 class _Stats:
     attempts: int = 0
-    tool_calls: list[str] = field(default_factory=list)
+    num_turns: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    cost_usd: float = 0.0
+
+
+async def run_cli(args: list[str], env: dict[str, str], cwd: str) -> tuple[int, str, str]:
+    """CLI 를 실행하고 끝날 때까지 기다린다. 바깥에서 취소(타임아웃)되면 anyio 가 프로세스를 종료한다."""
+    result = await anyio.run_process(args, env=env, cwd=cwd, check=False)
+    return result.returncode, result.stdout.decode("utf-8", "replace"), result.stderr.decode("utf-8", "replace")
 
 
 class Recommender:
     def __init__(
         self,
-        mcp_target: MCPServer | str,
         *,
+        mcp_url: str,
+        jas_abbr_lookup: AbbrLookup,
+        basis_abbr_lookup: AbbrLookup,
         model: str,
         effort: str,
         deadline_sec: float,
-        client: anthropic.AsyncAnthropic | None = None,
+        auth: AuthMode = "api_key",
+        cli_path: str = "claude",
+        max_concurrency: int = 3,
+        runner: CliRunner = run_cli,
     ):
-        # mcp_target: 같은 프로세스의 MCPServer 면 in-memory 로, URL 이면 streamable-http 로 붙는다.
-        self._mcp_target = mcp_target
+        self._mcp_url = mcp_url
+        # 약어 중복 판정 : 자체 표준 (폐기예정 포함)
+        self._jas_abbr_lookup = jas_abbr_lookup
+        # basedOn 검증 : 공통 표준(기후부 · 환경공단 · 행정안전부 · 2차) · 자체 표준 (폐기예정 · 폐기 제외)
+        self._basis_abbr_lookup = basis_abbr_lookup
         self._model = model
         self._effort = effort
         self._deadline_sec = deadline_sec
-        # 전체 시간은 deadline 으로 자르므로 SDK 재시도는 1회만
-        self._client = client or anthropic.AsyncAnthropic(max_retries=1)
+        self._auth = auth
+        self._cli_path = cli_path
+        self._runner = runner
+        # 요청마다 프로세스가 하나씩 뜨므로 동시 실행 수를 제한한다. 초과분은 deadline 안에서 대기
+        self._slots = anyio.Semaphore(max_concurrency)
 
-    async def recommend(self, ko_name: str) -> RecommendResult:
+    async def recommend(self, ko_name: str, project_id: int) -> RecommendResult:
         started = time.monotonic()
         stats = _Stats()
         try:
             with anyio.fail_after(self._deadline_sec):
-                rec = await self._run(ko_name, stats)
+                async with self._slots:
+                    rec = await self._recommend(ko_name, project_id, stats)
             return RecommendResult(status="OK", recommendation=rec, meta=self._meta(stats, started))
         except TimeoutError:
             failure = _Failed("TIMEOUT", f"AI 추천이 {self._deadline_sec:g}초 안에 끝나지 않았습니다.")
         except _Failed as e:
             failure = e
-        except anthropic.RateLimitError:
-            log.warning("Claude API 요청 한도 초과")
-            failure = _Failed("API_ERROR", "AI 요청이 많아 잠시 후 다시 시도해 주세요.")
-        except anthropic.APIStatusError as e:
-            log.error("Claude API 오류 status=%s request_id=%s: %s", e.status_code, e.request_id, e.message)
-            failure = _Failed("API_ERROR", "AI 서비스 호출에 실패했습니다.")
-        except anthropic.APIConnectionError as e:
-            log.error("Claude API 연결 실패: %s", e)
-            failure = _Failed("API_ERROR", "AI 서비스에 연결하지 못했습니다.")
 
-        log.info("추천 실패 ko_name=%s reason=%s attempts=%d", ko_name, failure.reason, stats.attempts)
+        log.info("추천 실패 ko_name=%s project_id=%s reason=%s attempts=%d", ko_name, project_id, failure.reason, stats.attempts)
         return RecommendResult(
             status="FAILED", failReason=failure.reason, message=failure.message, meta=self._meta(stats, started)
         )
 
-    async def _run(self, ko_name: str, stats: _Stats) -> Recommendation:
-        error: Exception
-        async with Client(self._mcp_target) as mcp_client:
-            try:
-                return await self._recommend_with(mcp_client, ko_name, stats)
-            except Exception as e:  # noqa: BLE001
-                # Client 안에서 던지면 TaskGroup 이 ExceptionGroup 으로 감싸므로, 블록을 나간 뒤 다시 던진다
-                error = e
-        raise error
-
-    async def _recommend_with(self, mcp_client: Client, ko_name: str, stats: _Stats) -> Recommendation:
-        tools = [
-            {"name": t.name, "description": t.description or "", "input_schema": t.input_schema}
-            for t in (await mcp_client.list_tools()).tools
-        ]
-        messages: list[dict[str, Any]] = [{"role": "user", "content": f"신청 한글명: {ko_name}"}]
-
+    async def _recommend(self, ko_name: str, project_id: int, stats: _Stats) -> Recommendation:
+        prompt = f"신청 한글명: {ko_name}"
         for attempt in range(1, MAX_RETRIES + 2):
             stats.attempts = attempt
-            text = await self._converse(mcp_client, tools, messages, stats)
+            output = await self._run_once(prompt, project_id, stats)
             try:
-                rec = Recommendation.model_validate_json(text)
+                rec = Recommendation.model_validate(output)
                 rec = rec.model_copy(update={"koName": ko_name})
-                await self._check_rules(mcp_client, rec, ko_name)
+                await self._check_rules(rec, ko_name, project_id)
                 return rec
             except (ValidationError, _RuleViolation) as e:
                 problem = _describe(e)
                 log.info("추천 응답 검증 실패 attempt=%d: %s", attempt, problem)
                 if attempt > MAX_RETRIES:
                     raise _Failed("INVALID_RESPONSE", f"AI 추천 결과가 규칙에 맞지 않습니다: {problem}") from e
-                messages.append(
-                    {"role": "user", "content": f"응답이 규칙에 맞지 않습니다: {problem}\n규칙을 지켜 다시 추천하세요."}
+                # CLI 는 세션을 남기지 않으므로 직전 응답과 문제점을 프롬프트에 붙여 다시 실행한다
+                prompt = (
+                    f"신청 한글명: {ko_name}\n\n"
+                    f"직전 추천: {json.dumps(output, ensure_ascii=False)}\n"
+                    f"응답이 규칙에 맞지 않습니다: {problem}\n규칙을 지켜 다시 추천하세요."
                 )
 
         raise AssertionError("unreachable")
 
-    async def _converse(
-        self, mcp_client: Client, tools: list[dict[str, Any]], messages: list[dict[str, Any]], stats: _Stats
-    ) -> str:
-        """Claude 가 도구 호출을 끝내고 최종 JSON 을 낼 때까지 대화를 이어간다."""
-        for _ in range(MAX_TOOL_ROUNDS):
-            response = await self._client.beta.messages.create(
-                model=self._model,
-                max_tokens=16000,
-                system=SYSTEM_PROMPT,
-                tools=tools,
-                messages=messages,
-                output_config={
-                    "effort": self._effort,
-                    "format": {"type": "json_schema", "schema": RECOMMENDATION_SCHEMA},
-                },
-                # 정책상 거절되면 서버가 권장 모델로 자동 재시도
-                betas=["server-side-fallback-2026-07-01"],
-                fallbacks="default",
-            )
-            stats.input_tokens += response.usage.input_tokens
-            stats.output_tokens += response.usage.output_tokens
+    async def _run_once(self, prompt: str, project_id: int, stats: _Stats) -> Any:
+        """CLI 를 한 번 실행하고 structured_output 을 돌려준다."""
+        with tempfile.TemporaryDirectory(prefix="jas-rcmd-") as workdir:
+            code, stdout, stderr = await self._runner(self.build_args(prompt, project_id), self.build_env(), workdir)
 
-            if response.stop_reason == "refusal":
-                raise _Failed("REFUSED", "AI 가 이 요청에 대한 추천을 거절했습니다.")
-            if response.stop_reason == "max_tokens":
-                raise _Failed("INVALID_RESPONSE", "AI 응답이 너무 길어 중단되었습니다.")
+        try:
+            data = json.loads(stdout)
+        except json.JSONDecodeError:
+            log.error("CLI 출력이 JSON 이 아닙니다 code=%s stderr=%s", code, stderr.strip()[:500])
+            raise _Failed("API_ERROR", "AI 서비스 호출에 실패했습니다.") from None
 
-            # thinking 블록 등을 포함한 content 를 그대로 이어 붙여야 다음 요청이 유효하다
-            messages.append({"role": "assistant", "content": response.content})
+        usage = data.get("usage") or {}
+        stats.num_turns += int(data.get("num_turns") or 0)
+        stats.input_tokens += int(usage.get("input_tokens") or 0)
+        stats.output_tokens += int(usage.get("output_tokens") or 0)
+        stats.cost_usd += float(data.get("total_cost_usd") or 0)
 
-            if response.stop_reason == "tool_use":
-                results = []
-                for block in response.content:
-                    if block.type == "tool_use":
-                        stats.tool_calls.append(block.name)
-                        results.append(await _call_tool(mcp_client, block.id, block.name, block.input))
-                messages.append({"role": "user", "content": results})
-                continue
+        if data.get("stop_reason") == "refusal":
+            raise _Failed("REFUSED", "AI 가 이 요청에 대한 추천을 거절했습니다.")
+        if data.get("subtype") == "error_max_turns":
+            raise _Failed("INVALID_RESPONSE", "AI 가 도구를 너무 많이 호출했습니다.")
+        if code != 0 or data.get("is_error"):
+            log.error("CLI 오류 code=%s subtype=%s result=%s", code, data.get("subtype"), str(data.get("result"))[:500])
+            raise _Failed("API_ERROR", "AI 서비스 호출에 실패했습니다.")
+        # 스키마를 지키지 못한 응답은 재시도 대상으로 넘긴다 (검증 단계에서 ValidationError)
+        return data.get("structured_output")
 
-            return "".join(b.text for b in response.content if b.type == "text")
+    def build_args(self, prompt: str, project_id: int) -> list[str]:
+        # 프로젝트는 도구 인자가 아니라 헤더로 넘긴다. LLM 이 다른 프로젝트를 조회할 수 없다
+        server = {"type": "http", "url": self._mcp_url, "headers": {PROJECT_HEADER: str(project_id)}}
+        mcp_config = {"mcpServers": {MCP_SERVER_NAME: server}}
+        args = [self._cli_path]
+        if self._auth == "api_key":
+            args.append("--bare")
+        args += [
+            "-p", prompt,
+            "--output-format", "json",
+            "--json-schema", json.dumps(RECOMMENDATION_SCHEMA, ensure_ascii=False),
+            "--system-prompt", SYSTEM_PROMPT,
+            "--mcp-config", json.dumps(mcp_config),
+            "--strict-mcp-config",
+            "--tools", "",
+            "--allowedTools", ",".join(f"mcp__{MCP_SERVER_NAME}__{name}" for name in TOOL_NAMES),
+            "--permission-mode", "dontAsk",
+            "--model", self._model,
+            "--effort", self._effort,
+            "--max-turns", str(MAX_TURNS),
+            "--no-session-persistence",
+        ]
+        return args
 
-        raise _Failed("INVALID_RESPONSE", "AI 가 도구를 너무 많이 호출했습니다.")
+    def build_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        # 업데이트 확인 · 텔레메트리 등 부가 통신 차단, MCP 서버 장애는 빨리 드러나게
+        env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        env.setdefault("MCP_TIMEOUT", "3000")
+        if self._auth == "subscription":
+            # API 키가 있으면 CLI 가 키를 우선 쓰므로, 구독 모드에서는 빼서 로그인 계정을 쓰게 한다
+            env.pop("ANTHROPIC_API_KEY", None)
+        return env
 
-    async def _check_rules(self, mcp_client: Client, rec: Recommendation, ko_name: str) -> None:
-        """LLM 이 기존 표준을 어기지 않았는지 서버에서 한 번 더 확인한다."""
-        dup = await _call_tool_json(mcp_client, "check_abbr_duplicate", {"abbr": rec.abbr})
-        others = [w["word_nm"] for w in dup["existing"] if w["word_nm"] != ko_name]
+    async def _check_rules(self, rec: Recommendation, ko_name: str, project_id: int) -> None:
+        """LLM 이 기존 표준을 어기지 않았는지 서버에서 한 번 더 확인한다. (자체 표준은 이 프로젝트 것만)"""
+        others = [w["word_nm"] for w in await self._jas_abbr_lookup(rec.abbr, project_id) if w["word_nm"] != ko_name]
         if others:
-            raise _RuleViolation(f"약어 {rec.abbr} 는 이미 '{others[0]}' 의 약어입니다.")
+            raise _RuleViolation(f"약어 {rec.abbr} 는 이미 자체 표준 '{others[0]}' 의 약어입니다.")
 
         for abbr in rec.basedOn:
-            found = await _call_tool_json(mcp_client, "check_abbr_duplicate", {"abbr": abbr})
-            if not found["duplicated"]:
-                raise _RuleViolation(f"basedOn 의 {abbr} 는 기존 표준 단어 약어가 아닙니다.")
+            if not await self._basis_abbr_lookup(abbr, project_id):
+                raise _RuleViolation(
+                    f"basedOn 의 {abbr} 는 공통 표준 · 자체 표준의 사용 중인 표준 단어 약어가 아닙니다."
+                )
 
     def _meta(self, stats: _Stats, started: float) -> RecommendMeta:
         return RecommendMeta(
             model=self._model,
+            auth=self._auth,
             attempts=stats.attempts,
-            toolCalls=stats.tool_calls,
+            numTurns=stats.num_turns,
             inputTokens=stats.input_tokens,
             outputTokens=stats.output_tokens,
+            costUsd=round(stats.cost_usd, 6),
             elapsedMs=int((time.monotonic() - started) * 1000),
         )
-
-
-async def _call_tool(mcp_client: Client, tool_use_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    result = await mcp_client.call_tool(name, arguments)
-    if result.structured_content is not None:
-        content = json.dumps(result.structured_content, ensure_ascii=False)
-    else:
-        content = "\n".join(c.text for c in result.content if c.type == "text")
-    return {"type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": result.is_error}
-
-
-async def _call_tool_json(mcp_client: Client, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    result = await mcp_client.call_tool(name, arguments)
-    if result.is_error or result.structured_content is None:
-        raise _Failed("INVALID_RESPONSE", f"규칙 검증용 도구 {name} 호출에 실패했습니다.")
-    return result.structured_content
 
 
 def _describe(e: Exception) -> str:
