@@ -5,6 +5,7 @@ Claude Code CLI 는 미리 정해 둔 JSON 을 출력하는 가짜 실행기로 
 """
 
 import json
+import logging
 
 import anyio
 
@@ -210,11 +211,12 @@ def test_other_project_word_cannot_be_basis():
 
 def test_project_goes_to_mcp_header_not_prompt():
     fake = FakeCli(cli_output({**GOOD, "basedOn": []}))
-    assert run(fake, project_id=7).status == "OK"
+    result = run(fake, project_id=7)
+    assert result.status == "OK"
     args = fake.calls[0]["args"]
 
     server = json.loads(arg(args, "--mcp-config"))["mcpServers"]["jas"]
-    assert server["headers"] == {"X-Project-Id": "7"}
+    assert server["headers"] == {"X-Project-Id": "7", "X-Request-Id": result.meta.requestId}
     # 프로젝트 ID 는 LLM 이 바꿀 수 없도록 프롬프트 · 도구 인자로 넘기지 않는다
     assert arg(args, "-p") == "신청 한글명: 고객번호"
 
@@ -245,7 +247,7 @@ def test_cli_error_and_broken_output():
 
 def test_api_key_mode_args():
     fake = FakeCli(cli_output(GOOD))
-    run(fake)
+    result = run(fake)
     args = fake.calls[0]["args"]
 
     assert args[:2] == ["claude", "--bare"]
@@ -258,8 +260,9 @@ def test_api_key_mode_args():
     ]
     assert arg(args, "--permission-mode") == "dontAsk"
     assert "--strict-mcp-config" in args and "--no-session-persistence" in args
+    headers = {"X-Project-Id": "1", "X-Request-Id": result.meta.requestId}
     assert json.loads(arg(args, "--mcp-config")) == {
-        "mcpServers": {"jas": {"type": "http", "url": "http://127.0.0.1:8000/mcp", "headers": {"X-Project-Id": "1"}}}
+        "mcpServers": {"jas": {"type": "http", "url": "http://127.0.0.1:8000/mcp", "headers": headers}}
     }
     assert json.loads(arg(args, "--json-schema"))["required"] == ["koName", "enName", "abbr", "reason", "basedOn"]
     assert arg(args, "--effort") == "low"
@@ -293,3 +296,30 @@ def test_concurrency_limit():
     # 한 번에 하나씩만 실행되므로 0.5초 안에 끝나는 건 1건, 나머지는 대기하다 TIMEOUT
     assert sorted(r.status for r in results) == ["FAILED", "FAILED", "OK"]
     assert len(fake.calls) == 2
+    # 요청 ID 는 추천마다 다르다
+    assert len({r.meta.requestId for r in results}) == 3
+
+
+def test_success_log_links_cli_runs_by_request_id(caplog):
+    caplog.set_level(logging.INFO, logger="jas_mcp.recommend")
+    result = run(FakeCli(cli_output(None), cli_output(GOOD)))
+    rid = result.meta.requestId
+
+    assert f"CLI 실행 rid={rid} attempt=1 code=0 subtype=success turns=3" in caplog.text
+    assert f"CLI 실행 rid={rid} attempt=2" in caplog.text
+    assert f"추천 응답 검증 실패 rid={rid} attempt=1" in caplog.text
+    assert f"추천 완료 rid={rid} ko_name='고객번호' project_id=1 abbr=CUST_NO attempts=2 turns=6 tokens=200/40" in caplog.text
+
+
+def test_failure_log_has_request_id(caplog):
+    caplog.set_level(logging.INFO, logger="jas_mcp.recommend")
+    result = run(FakeCli(cli_output(GOOD), delay=1), deadline=0.2)
+
+    assert f"추천 실패 rid={result.meta.requestId} ko_name='고객번호' project_id=1 reason=TIMEOUT" in caplog.text
+
+
+def test_cli_error_log_has_request_id(caplog):
+    caplog.set_level(logging.INFO, logger="jas_mcp.recommend")
+    result = run(FakeCli((1, "", "command not found")))
+
+    assert f"CLI 출력이 JSON 이 아닙니다 rid={result.meta.requestId} attempt=1 code=1" in caplog.text

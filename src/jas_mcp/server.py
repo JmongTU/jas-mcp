@@ -3,11 +3,14 @@
 원칙: 도구는 '조회'만 한다. LLM 은 추천만 하고, 최종 확정은 항상 관리자 승인.
 표준사전은 프로젝트마다 다르므로 도구는 MCP 요청 헤더(X-Project-Id)의 프로젝트 기준으로 조회한다.
 도구 인자가 아니라 헤더로 받아서 LLM 이 다른 프로젝트를 조회할 수 없다. (헤더는 추천 API 가 CLI 설정에 넣는다)
+도구 호출마다 한 줄 로그를 남긴다. rid 는 추천 요청 ID(X-Request-Id)로, recommend.py 의 추천 · CLI 실행 로그와 이어진다.
 """
 
 import hmac
 import logging
-from typing import Annotated
+import re
+import time
+from typing import Annotated, Any
 
 import anyio.to_thread
 from mcp.server.mcpserver import Context, MCPServer
@@ -19,9 +22,12 @@ from starlette.responses import JSONResponse
 
 from jas_mcp import db, queries
 from jas_mcp.config import Settings
-from jas_mcp.recommend import PROJECT_HEADER, Recommender
+from jas_mcp.recommend import PROJECT_HEADER, REQUEST_HEADER, Recommender
 
 log = logging.getLogger(__name__)
+
+# 로그에 그대로 남겨도 되는 요청 ID 형식 (줄바꿈 등으로 로그를 꾸미지 못하게)
+_REQUEST_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
 
 # 회의록 7회차 기준: 유사도 0.2 미만은 '참고'로만 표시
 SIMILARITY_REFERENCE_THRESHOLD = 0.2
@@ -81,13 +87,30 @@ def fetch_ref_words(sql: str, params: dict, sources: tuple[str, ...] = queries.S
     return rows
 
 
+def _header(ctx: Context, name: str) -> str:
+    headers = ctx.headers or {}
+    return next((v for k, v in headers.items() if k.lower() == name.lower()), "")
+
+
 def project_id_of(ctx: Context) -> int:
     """MCP 요청 헤더의 프로젝트 ID. 없으면 다른 프로젝트 표준이 섞이지 않도록 조회하지 않는다."""
-    headers = ctx.headers or {}
-    value = next((v for k, v in headers.items() if k.lower() == PROJECT_HEADER.lower()), "")
+    value = _header(ctx, PROJECT_HEADER)
     if not value.isdigit() or int(value) < 1:
         raise ToolError(f"{PROJECT_HEADER} 헤더에 프로젝트 ID 가 필요합니다.")
     return int(value)
+
+
+def request_id_of(ctx: Context) -> str:
+    """도구 로그를 추천 요청과 잇는 요청 ID. 없거나 형식이 맞지 않으면 '-'"""
+    value = _header(ctx, REQUEST_HEADER)
+    return value if _REQUEST_ID.fullmatch(value) else "-"
+
+
+def _log_tool(tool: str, ctx: Context, project_id: int, started: float, **fields: Any) -> None:
+    """도구 호출 한 줄 로그. 인자는 신청 한글명 · 약어 정도라 그대로 남긴다 (문자열은 repr 로 줄바꿈 방지)"""
+    detail = " ".join(f"{k}={v!r}" if isinstance(v, str) else f"{k}={v}" for k, v in fields.items())
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+    log.info("tool=%s rid=%s project=%s %s %dms", tool, request_id_of(ctx), project_id, detail, elapsed_ms)
 
 
 @mcp.tool(title="기존 표준 단어 조회", annotations=_READ_ONLY)
@@ -98,8 +121,11 @@ def find_existing_words(ko_name: KoName, ctx: Context, limit: Annotated[int, Fie
     추천 시에는 여기서 나온 기존 단어 조합을 새 단어보다 우선한다.
     같은 단어가 사전마다 다른 약어로 나오면 sources 우선순위가 높은 쪽을 쓴다.
     """
-    params = {"ko_name": ko_name, "limit": limit, "project_id": project_id_of(ctx)}
-    return [RefWord(**row) for row in fetch_ref_words(queries.FIND_WORDS_IN_NAME, params)]
+    started = time.perf_counter()
+    project_id = project_id_of(ctx)
+    rows = fetch_ref_words(queries.FIND_WORDS_IN_NAME, {"ko_name": ko_name, "limit": limit, "project_id": project_id})
+    _log_tool("find_existing_words", ctx, project_id, started, ko_name=ko_name, rows=len(rows))
+    return [RefWord(**row) for row in rows]
 
 
 @mcp.tool(title="약어 중복 확인", annotations=_READ_ONLY)
@@ -112,6 +138,7 @@ def check_abbr_duplicate(
     duplicated 가 true 인 약어는 추천 결과에 넣지 않는다.
     public_usage 에 뜻이 다른 단어가 있으면 혼동을 피하도록 다른 약어를 고려한다.
     """
+    started = time.perf_counter()
     project_id = project_id_of(ctx)
     rows = db.fetch_all(queries.FIND_JAS_BY_ABBR, {"abbr": abbr, "project_id": project_id})
     public = fetch_ref_words(
@@ -119,6 +146,7 @@ def check_abbr_duplicate(
         {"abbr": abbr, "limit": PUBLIC_USAGE_LIMIT, "project_id": project_id},
         queries.PUBLIC_SOURCES,
     )
+    _log_tool("check_abbr_duplicate", ctx, project_id, started, abbr=abbr, duplicated=bool(rows), public=len(public))
     return AbbrCheckResult(
         abbr=abbr,
         duplicated=bool(rows),
@@ -133,7 +161,10 @@ def find_similar_words(keyword: KoName, ctx: Context, limit: Annotated[int, Fiel
 
     reference_only 가 true 인 결과는 유사도가 낮으므로 참고로만 쓴다.
     """
-    rows = fetch_ref_words(queries.FIND_SIMILAR, {"keyword": keyword, "limit": limit, "project_id": project_id_of(ctx)})
+    started = time.perf_counter()
+    project_id = project_id_of(ctx)
+    rows = fetch_ref_words(queries.FIND_SIMILAR, {"keyword": keyword, "limit": limit, "project_id": project_id})
+    _log_tool("find_similar_words", ctx, project_id, started, keyword=keyword, rows=len(rows))
     return [
         SimilarWord(**row, reference_only=row["score"] < SIMILARITY_REFERENCE_THRESHOLD)
         for row in rows

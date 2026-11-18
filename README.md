@@ -37,7 +37,8 @@ React(채팅) ──STOMP──> jas-back ──POST /recommend──> jas-mcp �
   "failReason": null,
   "message": null,
   "meta": { "model": "claude-opus-5-5", "auth": "api_key", "attempts": 1, "numTurns": 3,
-            "inputTokens": 2100, "outputTokens": 180, "costUsd": 0.012, "elapsedMs": 4300 }
+            "inputTokens": 2100, "outputTokens": 180, "costUsd": 0.012, "elapsedMs": 4300,
+            "requestId": "9f3c2a1b7e40" }
 }
 ```
 
@@ -50,7 +51,22 @@ React(채팅) ──STOMP──> jas-back ──POST /recommend──> jas-mcp �
 | `REFUSED` | Claude가 요청을 거절함 |
 | `API_ERROR` | CLI 실행 실패, 인증 실패(API 키·로그인 만료), Claude API 오류·요청 한도 초과 |
 
-`meta`는 BE의 호출 로그 테이블에 그대로 남기면 됩니다.
+`meta`는 BE의 호출 로그 테이블에 그대로 남기면 됩니다. `meta.requestId` 로 아래 jas-mcp 로그를 찾을 수 있습니다.
+
+### 로그
+
+추천 1건마다 요청 ID(`rid`)를 만들어 CLI 의 MCP 설정 헤더(`X-Request-Id`)로 넘기므로, 추천 · CLI 실행 · 도구 호출 로그가 같은 `rid` 로 이어집니다. (콘솔 출력, Docker 는 `docker logs`)
+
+```
+INFO jas_mcp.server: tool=find_existing_words rid=9f3c2a1b7e40 project=3 ko_name='고객번호' rows=2 4ms
+INFO jas_mcp.server: tool=check_abbr_duplicate rid=9f3c2a1b7e40 project=3 abbr='CUST_NO' duplicated=False public=0 3ms
+INFO jas_mcp.recommend: CLI 실행 rid=9f3c2a1b7e40 attempt=1 code=0 subtype=success turns=3 4210ms
+INFO jas_mcp.recommend: 추천 완료 rid=9f3c2a1b7e40 ko_name='고객번호' project_id=3 abbr=CUST_NO attempts=1 turns=3 tokens=2100/180 cost=$0.0120 4300ms
+```
+
+- `CLI 실행` 의 시간은 CLI 기동 · MCP 연결 · 모델 응답을 합친 값입니다 (응답 시간 기준 10초 점검용).
+- 실패는 `추천 실패 rid=… reason=…`, 형식 · 규칙 위반으로 재시도할 때는 `추천 응답 검증 실패 rid=… attempt=…` 가 남습니다.
+- Claude API 로 보낸 프롬프트 · 응답 원문은 남기지 않습니다.
 
 ### 동작 순서
 

@@ -1,6 +1,7 @@
 """DB 없이 돌릴 수 있는 기본 테스트: 도구 등록 · 입력 스키마, 조회 사전 · 프로젝트 범위와 결과 정리."""
 
 import json
+import logging
 
 import anyio
 import pytest
@@ -25,7 +26,7 @@ class FakeCtx:
         self.headers = headers
 
 
-CTX = FakeCtx({"x-project-id": "3"})
+CTX = FakeCtx({"x-project-id": "3", "x-request-id": "rid123"})
 
 
 class FakeDb:
@@ -162,6 +163,36 @@ def test_basis_lookup_uses_all_reference_sources(monkeypatch):
     }
 
 
+def test_tool_calls_are_logged_with_request_id(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="jas_mcp.server")
+    fake = FakeDb({
+        queries.FIND_WORDS_IN_NAME: [_word("W1", "고객", "CUST", ["JAS"]), _word("W2", "번호", "NO", ["JAS"])],
+        queries.FIND_JAS_BY_ABBR: [],
+        queries.FIND_ACTIVE_BY_ABBR: [_word("MOIS-W1", "일자", "DT", ["MOIS"])],
+        queries.FIND_SIMILAR: [_word("W1", "고객", "CUST", ["JAS"], score=1.0)],
+    })
+    monkeypatch.setattr(db, "fetch_all", fake)
+
+    server.find_existing_words("고객번호", CTX)
+    server.check_abbr_duplicate("DT", CTX)
+    server.find_similar_words("고객", CTX)
+
+    assert "tool=find_existing_words rid=rid123 project=3 ko_name='고객번호' rows=2" in caplog.text
+    assert "tool=check_abbr_duplicate rid=rid123 project=3 abbr='DT' duplicated=False public=1" in caplog.text
+    assert "tool=find_similar_words rid=rid123 project=3 keyword='고객' rows=1" in caplog.text
+
+
+@pytest.mark.parametrize("value", [None, "", "a\nb", "x" * 65, "한글"])
+def test_odd_request_id_is_not_logged_as_is(monkeypatch, caplog, value):
+    caplog.set_level(logging.INFO, logger="jas_mcp.server")
+    monkeypatch.setattr(db, "fetch_all", FakeDb({}))
+    headers = {"x-project-id": "3"} | ({} if value is None else {"x-request-id": value})
+
+    server.find_existing_words("고객번호", FakeCtx(headers))
+
+    assert "tool=find_existing_words rid=- project=3" in caplog.text
+
+
 def test_jas_lookup_is_scoped_to_project(monkeypatch):
     fake = FakeDb({})
     monkeypatch.setattr(db, "fetch_all", fake)
@@ -178,7 +209,7 @@ class FakeRecommender:
     async def recommend(self, ko_name: str, project_id: int) -> RecommendResult:
         self.calls.append((ko_name, project_id))
         meta = RecommendMeta(model="m", auth="api_key", attempts=1, numTurns=1, inputTokens=0, outputTokens=0,
-                             costUsd=0, elapsedMs=0)
+                             costUsd=0, elapsedMs=0, requestId="rid")
         return RecommendResult(status="FAILED", failReason="TIMEOUT", message="x", meta=meta)
 
 

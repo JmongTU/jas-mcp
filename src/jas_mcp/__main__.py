@@ -8,7 +8,10 @@ from jas_mcp.server import mcp, setup_recommender
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # MCP SDK 가 MCPServer 를 만들 때(import 시점) 루트 로거를 '%(message)s' 형식으로 먼저 설정하므로 force 로 덮어쓴다
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", force=True)
+    # 세션 없는(stateless) 요청마다 찍히는 'Terminating session: None' 은 숨긴다
+    logging.getLogger("mcp.server.streamable_http").setLevel(logging.WARNING)
     settings = load_settings()
     db.init_pool(settings.database_url, settings.db_pool_max)
     setup_recommender(settings)

@@ -16,6 +16,9 @@ Claude Code 는 --mcp-config 로 이 서버의 MCP 엔드포인트(/mcp)에 붙�
 추천은 신청 초안의 기본값으로만 쓰인다. 신청자가 제출하고 관리자가 승인해야 자체 표준으로 등록된다.
 근거 사전은 공통 표준(기후부 · 환경공단 · 행정안전부 · 2차) · 자체 표준, 약어 중복 판정은 자체 표준만 본다. (queries.py)
 자체 표준은 요청한 프로젝트 것만 본다. CLI 의 MCP 설정에 프로젝트 헤더(X-Project-Id)를 넣어 도구가 그 프로젝트로 조회하게 한다.
+
+로그 : 추천 1건마다 요청 ID(rid)를 만들어 MCP 헤더(X-Request-Id)와 meta.requestId 에 넣는다.
+       추천 결과 · CLI 실행 · 도구 호출(server.py) 로그가 같은 rid 로 이어지고, BE 호출 로그(t_rcmd_log.meta_json)에서도 찾을 수 있다.
 """
 
 import json
@@ -23,6 +26,7 @@ import logging
 import os
 import tempfile
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -41,6 +45,8 @@ MCP_SERVER_NAME = "jas"
 TOOL_NAMES = ["find_existing_words", "check_abbr_duplicate", "find_similar_words"]
 # MCP 도구가 조회할 프로젝트를 알려주는 헤더 (server.py 의 도구가 읽는다)
 PROJECT_HEADER = "X-Project-Id"
+# 도구 호출 로그를 추천 요청과 잇는 헤더 (server.py 의 도구 로그에 rid 로 남는다)
+REQUEST_HEADER = "X-Request-Id"
 
 SYSTEM_PROMPT = """\
 당신은 통합 데이터 표준사전의 표준 단어·용어 추천 도우미입니다.
@@ -100,6 +106,7 @@ class RecommendMeta(BaseModel):
     outputTokens: int
     costUsd: float
     elapsedMs: int
+    requestId: str = Field(description="jas-mcp 로그의 rid. 추천 · CLI 실행 · 도구 호출 로그를 이 값으로 찾는다")
 
 
 class RecommendResult(BaseModel):
@@ -167,27 +174,36 @@ class Recommender:
 
     async def recommend(self, ko_name: str, project_id: int) -> RecommendResult:
         started = time.monotonic()
+        request_id = uuid.uuid4().hex[:12]
         stats = _Stats()
         try:
             with anyio.fail_after(self._deadline_sec):
                 async with self._slots:
-                    rec = await self._recommend(ko_name, project_id, stats)
-            return RecommendResult(status="OK", recommendation=rec, meta=self._meta(stats, started))
+                    rec = await self._recommend(ko_name, project_id, request_id, stats)
+            meta = self._meta(request_id, stats, started)
+            log.info(
+                "추천 완료 rid=%s ko_name=%r project_id=%s abbr=%s attempts=%d turns=%d tokens=%d/%d cost=$%.4f %dms",
+                request_id, ko_name, project_id, rec.abbr, meta.attempts, meta.numTurns,
+                meta.inputTokens, meta.outputTokens, meta.costUsd, meta.elapsedMs,
+            )
+            return RecommendResult(status="OK", recommendation=rec, meta=meta)
         except TimeoutError:
             failure = _Failed("TIMEOUT", f"AI 추천이 {self._deadline_sec:g}초 안에 끝나지 않았습니다.")
         except _Failed as e:
             failure = e
 
-        log.info("추천 실패 ko_name=%s project_id=%s reason=%s attempts=%d", ko_name, project_id, failure.reason, stats.attempts)
-        return RecommendResult(
-            status="FAILED", failReason=failure.reason, message=failure.message, meta=self._meta(stats, started)
+        meta = self._meta(request_id, stats, started)
+        log.info(
+            "추천 실패 rid=%s ko_name=%r project_id=%s reason=%s attempts=%d %dms",
+            request_id, ko_name, project_id, failure.reason, meta.attempts, meta.elapsedMs,
         )
+        return RecommendResult(status="FAILED", failReason=failure.reason, message=failure.message, meta=meta)
 
-    async def _recommend(self, ko_name: str, project_id: int, stats: _Stats) -> Recommendation:
+    async def _recommend(self, ko_name: str, project_id: int, request_id: str, stats: _Stats) -> Recommendation:
         prompt = f"신청 한글명: {ko_name}"
         for attempt in range(1, MAX_RETRIES + 2):
             stats.attempts = attempt
-            output = await self._run_once(prompt, project_id, stats)
+            output = await self._run_once(prompt, project_id, request_id, stats)
             try:
                 rec = Recommendation.model_validate(output)
                 rec = rec.model_copy(update={"koName": ko_name})
@@ -195,7 +211,7 @@ class Recommender:
                 return rec
             except (ValidationError, _RuleViolation) as e:
                 problem = _describe(e)
-                log.info("추천 응답 검증 실패 attempt=%d: %s", attempt, problem)
+                log.info("추천 응답 검증 실패 rid=%s attempt=%d: %s", request_id, attempt, problem)
                 if attempt > MAX_RETRIES:
                     raise _Failed("INVALID_RESPONSE", f"AI 추천 결과가 규칙에 맞지 않습니다: {problem}") from e
                 # CLI 는 세션을 남기지 않으므로 직전 응답과 문제점을 프롬프트에 붙여 다시 실행한다
@@ -207,17 +223,28 @@ class Recommender:
 
         raise AssertionError("unreachable")
 
-    async def _run_once(self, prompt: str, project_id: int, stats: _Stats) -> Any:
+    async def _run_once(self, prompt: str, project_id: int, request_id: str, stats: _Stats) -> Any:
         """CLI 를 한 번 실행하고 structured_output 을 돌려준다."""
+        started = time.monotonic()
         with tempfile.TemporaryDirectory(prefix="jas-rcmd-") as workdir:
-            code, stdout, stderr = await self._runner(self.build_args(prompt, project_id), self.build_env(), workdir)
+            args = self.build_args(prompt, project_id, request_id)
+            code, stdout, stderr = await self._runner(args, self.build_env(), workdir)
+        elapsed_ms = int((time.monotonic() - started) * 1000)
 
         try:
             data = json.loads(stdout)
         except json.JSONDecodeError:
-            log.error("CLI 출력이 JSON 이 아닙니다 code=%s stderr=%s", code, stderr.strip()[:500])
+            log.error(
+                "CLI 출력이 JSON 이 아닙니다 rid=%s attempt=%d code=%s %dms stderr=%s",
+                request_id, stats.attempts, code, elapsed_ms, stderr.strip()[:500],
+            )
             raise _Failed("API_ERROR", "AI 서비스 호출에 실패했습니다.") from None
 
+        # CLI 기동 · MCP 연결 · 모델 응답을 합친 시간. 응답 시간 기준(10초) 점검용
+        log.info(
+            "CLI 실행 rid=%s attempt=%d code=%s subtype=%s turns=%s %dms",
+            request_id, stats.attempts, code, data.get("subtype"), data.get("num_turns"), elapsed_ms,
+        )
         usage = data.get("usage") or {}
         stats.num_turns += int(data.get("num_turns") or 0)
         stats.input_tokens += int(usage.get("input_tokens") or 0)
@@ -229,14 +256,19 @@ class Recommender:
         if data.get("subtype") == "error_max_turns":
             raise _Failed("INVALID_RESPONSE", "AI 가 도구를 너무 많이 호출했습니다.")
         if code != 0 or data.get("is_error"):
-            log.error("CLI 오류 code=%s subtype=%s result=%s", code, data.get("subtype"), str(data.get("result"))[:500])
+            log.error(
+                "CLI 오류 rid=%s code=%s subtype=%s result=%s",
+                request_id, code, data.get("subtype"), str(data.get("result"))[:500],
+            )
             raise _Failed("API_ERROR", "AI 서비스 호출에 실패했습니다.")
         # 스키마를 지키지 못한 응답은 재시도 대상으로 넘긴다 (검증 단계에서 ValidationError)
         return data.get("structured_output")
 
-    def build_args(self, prompt: str, project_id: int) -> list[str]:
+    def build_args(self, prompt: str, project_id: int, request_id: str) -> list[str]:
         # 프로젝트는 도구 인자가 아니라 헤더로 넘긴다. LLM 이 다른 프로젝트를 조회할 수 없다
-        server = {"type": "http", "url": self._mcp_url, "headers": {PROJECT_HEADER: str(project_id)}}
+        # 요청 ID 는 도구 호출 로그를 이 추천과 잇는 용도
+        headers = {PROJECT_HEADER: str(project_id), REQUEST_HEADER: request_id}
+        server = {"type": "http", "url": self._mcp_url, "headers": headers}
         mcp_config = {"mcpServers": {MCP_SERVER_NAME: server}}
         args = [self._cli_path]
         if self._auth == "api_key":
@@ -280,7 +312,7 @@ class Recommender:
                     f"basedOn 의 {abbr} 는 공통 표준 · 자체 표준의 사용 중인 표준 단어 약어가 아닙니다."
                 )
 
-    def _meta(self, stats: _Stats, started: float) -> RecommendMeta:
+    def _meta(self, request_id: str, stats: _Stats, started: float) -> RecommendMeta:
         return RecommendMeta(
             model=self._model,
             auth=self._auth,
@@ -290,6 +322,7 @@ class Recommender:
             outputTokens=stats.output_tokens,
             costUsd=round(stats.cost_usd, 6),
             elapsedMs=int((time.monotonic() - started) * 1000),
+            requestId=request_id,
         )
 
 
