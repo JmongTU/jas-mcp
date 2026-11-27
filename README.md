@@ -17,7 +17,7 @@ React(채팅) ──STOMP──> jas-back ──POST /recommend──> jas-mcp �
 
 ## 추천 API
 
-`POST /recommend` (헤더 `X-Internal-Token`: `RECOMMEND_API_TOKEN` 설정 시 필수)
+`POST /recommend` (헤더 `X-Internal-Token`: `RECOMMEND_API_TOKEN` 설정 시 필수. `/mcp` 도구 호출도 같음)
 
 ```json
 { "koName": "고객번호", "projectId": 3 }
@@ -169,7 +169,7 @@ docker run --rm -p 8000:8000 --env-file .env -e MCP_HOST=0.0.0.0 -e CLAUDE_AUTH=
 | `RECOMMEND_DEADLINE_SEC` | `9` | BE 타임아웃(10초)보다 짧게. 시간이 넘으면 CLI 프로세스를 종료 |
 | `RECOMMEND_MAX_CONCURRENCY` | `3` | 동시에 실행할 CLI 프로세스 수 |
 | `MCP_SERVER_URL` | (비움) | CLI 가 붙을 MCP 주소. 비우면 `http://127.0.0.1:{MCP_PORT}/mcp` |
-| `RECOMMEND_API_TOKEN` | (비움) | 설정하면 `/recommend`에 `X-Internal-Token` 헤더 필요 |
+| `RECOMMEND_API_TOKEN` | (비움) | 설정하면 `/recommend` 와 `/mcp` 도구에 `X-Internal-Token` 헤더 필요. `MCP_HOST` 가 127.0.0.1 · localhost 가 아니면(컨테이너 등) 필수 |
 
 비밀정보는 커밋하지 않습니다. `.env.example` 만 커밋하고, 배포 시에는 Jenkins Credentials 로 주입합니다.
 

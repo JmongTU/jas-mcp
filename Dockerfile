@@ -19,6 +19,7 @@ COPY src ./src
 RUN pip install .
 
 # 컨테이너(팀 서버)는 항상 API 키 인증. ANTHROPIC_API_KEY 는 실행 시 주입 (Jenkins Credentials)
+# 0.0.0.0 으로 열기 때문에 RECOMMEND_API_TOKEN 도 실행 시 주입해야 서버가 뜬다 (jas-back jas.mcp.token 과 같은 값)
 # CLI 가 설정 파일을 쓸 수 있도록 HOME 을 쓰기 가능한 곳으로
 ENV MCP_TRANSPORT=streamable-http \
     MCP_HOST=0.0.0.0 \

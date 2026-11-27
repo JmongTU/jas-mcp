@@ -22,7 +22,7 @@ from starlette.responses import JSONResponse
 
 from jas_mcp import db, queries
 from jas_mcp.config import Settings
-from jas_mcp.recommend import PROJECT_HEADER, REQUEST_HEADER, Recommender
+from jas_mcp.recommend import PROJECT_HEADER, REQUEST_HEADER, TOKEN_HEADER, Recommender
 
 log = logging.getLogger(__name__)
 
@@ -92,8 +92,16 @@ def _header(ctx: Context, name: str) -> str:
     return next((v for k, v in headers.items() if k.lower() == name.lower()), "")
 
 
+def _check_token(ctx: Context) -> None:
+    """RECOMMEND_API_TOKEN 이 있으면 /mcp 도구도 같은 값의 X-Internal-Token 헤더가 있어야 한다 (CLI 는 --mcp-config 헤더로 싣는다)"""
+    if _recommend_api_token is not None and not hmac.compare_digest(_header(ctx, TOKEN_HEADER), _recommend_api_token):
+        raise ToolError("인증 실패")
+
+
 def project_id_of(ctx: Context) -> int:
-    """MCP 요청 헤더의 프로젝트 ID. 없으면 다른 프로젝트 표준이 섞이지 않도록 조회하지 않는다."""
+    """MCP 요청 헤더의 프로젝트 ID. 없으면 다른 프로젝트 표준이 섞이지 않도록 조회하지 않는다.
+    모든 도구가 먼저 부르므로 내부 토큰도 여기서 확인한다."""
+    _check_token(ctx)
     value = _header(ctx, PROJECT_HEADER)
     if not value.isdigit() or int(value) < 1:
         raise ToolError(f"{PROJECT_HEADER} 헤더에 프로젝트 ID 가 필요합니다.")
@@ -204,10 +212,11 @@ def setup_recommender(settings: Settings) -> None:
         auth=settings.claude_auth,
         cli_path=settings.claude_cli_path,
         max_concurrency=settings.recommend_max_concurrency,
+        internal_token=settings.recommend_api_token,
     )
     _recommend_api_token = settings.recommend_api_token
     if _recommend_api_token is None:
-        log.warning("RECOMMEND_API_TOKEN 이 없어 /recommend 를 인증 없이 엽니다. 내부망에서만 쓰세요.")
+        log.warning("RECOMMEND_API_TOKEN 이 없어 /recommend 와 /mcp 를 인증 없이 엽니다. 이 PC(127.0.0.1)에서만 쓰세요.")
     if settings.claude_auth == "subscription":
         log.warning(
             "CLAUDE_AUTH=subscription : 이 PC 에 로그인된 Claude 구독으로 추천합니다. "
@@ -241,6 +250,7 @@ async def recommend(request: Request) -> JSONResponse:
 async def health(_: Request) -> JSONResponse:
     try:
         await anyio.to_thread.run_sync(db.fetch_all, "SELECT 1", {})
-    except Exception as e:  # noqa: BLE001 - 헬스체크는 원인만 알려주면 된다
-        return JSONResponse({"status": "down", "db": str(e)}, status_code=503)
+    except Exception:  # noqa: BLE001 - 원인(접속 주소 · 계정이 들어 있을 수 있음)은 로그에만 남긴다
+        log.exception("헬스체크 : DB 연결 실패")
+        return JSONResponse({"status": "down", "db": "error"}, status_code=503)
     return JSONResponse({"status": "ok"})

@@ -8,6 +8,7 @@ import json
 import logging
 
 import anyio
+import pytest
 
 from jas_mcp.recommend import Recommender
 
@@ -323,3 +324,37 @@ def test_cli_error_log_has_request_id(caplog):
     result = run(FakeCli((1, "", "command not found")))
 
     assert f"CLI 출력이 JSON 이 아닙니다 rid={result.meta.requestId} attempt=1 code=1" in caplog.text
+
+
+def test_internal_token_goes_to_mcp_header():
+    # /mcp 도구가 내부 토큰을 확인하므로 CLI 설정 헤더에 같이 싣는다 (보안 점검 M2)
+    fake = FakeCli(cli_output({**GOOD, "basedOn": []}))
+    rec = Recommender(
+        mcp_url="http://127.0.0.1:8000/mcp", jas_abbr_lookup=fake_jas_lookup, basis_abbr_lookup=fake_basis_lookup,
+        model="test-model", effort="low", deadline_sec=5, internal_token="secret-token", runner=fake,
+    )
+    result = anyio.run(rec.recommend, "고객번호", 7)
+    assert result.status == "OK"
+    server = json.loads(arg(fake.calls[0]["args"], "--mcp-config"))["mcpServers"]["jas"]
+    assert server["headers"]["X-Internal-Token"] == "secret-token"
+
+
+@pytest.mark.parametrize("host, token, ok", [
+    ("127.0.0.1", "", True),
+    ("0.0.0.0", "", False),
+    ("0.0.0.0", "secret-token", True),
+])
+def test_settings_require_token_on_open_host(monkeypatch, host, token, ok):
+    from jas_mcp.config import load_settings
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://x")
+    monkeypatch.setenv("MCP_TRANSPORT", "streamable-http")
+    monkeypatch.setenv("MCP_HOST", host)
+    monkeypatch.setenv("RECOMMEND_API_TOKEN", token)
+    monkeypatch.setenv("CLAUDE_AUTH", "api_key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    if ok:
+        assert load_settings().recommend_api_token == (token or None)
+    else:
+        with pytest.raises(RuntimeError, match="RECOMMEND_API_TOKEN"):
+            load_settings()

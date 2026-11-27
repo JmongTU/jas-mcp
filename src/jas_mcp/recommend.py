@@ -47,6 +47,8 @@ TOOL_NAMES = ["find_existing_words", "check_abbr_duplicate", "find_similar_words
 PROJECT_HEADER = "X-Project-Id"
 # 도구 호출 로그를 추천 요청과 잇는 헤더 (server.py 의 도구 로그에 rid 로 남는다)
 REQUEST_HEADER = "X-Request-Id"
+# 내부 토큰 헤더 : /recommend 와 /mcp 도구가 같은 값(RECOMMEND_API_TOKEN)을 확인한다 (server.py)
+TOKEN_HEADER = "X-Internal-Token"
 
 SYSTEM_PROMPT = """\
 당신은 통합 데이터 표준사전의 표준 단어·용어 추천 도우미입니다.
@@ -55,10 +57,16 @@ SYSTEM_PROMPT = """\
 참고 사전은 우선순위 순으로 MCEE(기후부 표준), KECO(환경공단 표준), MOIS(행정안전부 공통표준), HWIS2(2차 표준), JAS(프로젝트 자체 표준)입니다.
 도구 결과의 sources 는 그 단어·약어를 쓰는 사전입니다.
 
+도구 호출 순서 (응답 시간 제한이 있으므로 정해진 횟수만 호출합니다):
+- 첫 턴: find_existing_words(한글명 전체) 와 find_similar_words(한글명 전체) 를 함께 한 번씩 호출합니다.
+  find_existing_words 는 한글명 안에 들어 있는 기존 단어를 이미 모두 찾아 줍니다. 결과가 없어도 한글명을 쪼개거나 다른 말로 바꿔 다시 호출하지 않습니다.
+- 새 약어를 만들었으면 check_abbr_duplicate 를 한 번 호출합니다. 중복이면 다른 약어로 한 번만 더 확인합니다.
+- 그 밖의 도구 호출은 하지 않고 바로 최종 답을 냅니다.
+
 규칙:
-1. 먼저 find_existing_words 로 한글명을 구성하는 기존 표준 단어를 확인합니다. 기존 단어의 약어를 조합할 수 있으면 반드시 그 조합을 씁니다. (예: 고객(CUST) + 번호(NO) → CUST_NO)
+1. find_existing_words 에서 나온 기존 단어의 약어를 조합할 수 있으면 반드시 그 조합을 씁니다. (예: 고객(CUST) + 번호(NO) → CUST_NO)
 2. 같은 단어가 사전마다 다른 약어로 나오면 우선순위가 높은 사전의 약어를 씁니다.
-3. 기존 단어로 표현할 수 없는 부분만 새 약어를 만듭니다. 새 약어를 만들었으면 check_abbr_duplicate 로 확인합니다. duplicated 가 true 이거나 public_usage 에 뜻이 다른 단어가 있으면 다른 약어를 만듭니다.
+3. 기존 단어로 표현할 수 없는 부분만 새 약어를 만듭니다. find_similar_words 결과는 약어를 지을 때 참고만 합니다. check_abbr_duplicate 결과 duplicated 가 true 이거나 public_usage 에 뜻이 다른 단어가 있으면 다른 약어를 만듭니다.
 4. 약어는 영문 대문자로 시작하고 영문 대문자, 숫자, 밑줄(_)만 씁니다.
 5. basedOn 에는 근거로 쓴 기존 표준 단어의 약어만 넣습니다. 새로 만든 약어는 넣지 않습니다.
 6. reason 은 한국어 한두 문장으로 어느 사전의 어떤 단어를 근거로 했는지 설명합니다. (예: 행정안전부 '고객(CUST)' + 행정안전부 '번호(NO)' 조합)
@@ -156,9 +164,12 @@ class Recommender:
         auth: AuthMode = "api_key",
         cli_path: str = "claude",
         max_concurrency: int = 3,
+        internal_token: str | None = None,
         runner: CliRunner = run_cli,
     ):
         self._mcp_url = mcp_url
+        # CLI 가 /mcp 도구를 부를 때 실을 내부 토큰 (없으면 헤더 생략)
+        self._internal_token = internal_token
         # 약어 중복 판정 : 자체 표준 (폐기예정 포함)
         self._jas_abbr_lookup = jas_abbr_lookup
         # basedOn 검증 : 공통 표준(기후부 · 환경공단 · 행정안전부 · 2차) · 자체 표준 (폐기예정 · 폐기 제외)
@@ -268,6 +279,8 @@ class Recommender:
         # 프로젝트는 도구 인자가 아니라 헤더로 넘긴다. LLM 이 다른 프로젝트를 조회할 수 없다
         # 요청 ID 는 도구 호출 로그를 이 추천과 잇는 용도
         headers = {PROJECT_HEADER: str(project_id), REQUEST_HEADER: request_id}
+        if self._internal_token:
+            headers[TOKEN_HEADER] = self._internal_token
         server = {"type": "http", "url": self._mcp_url, "headers": headers}
         mcp_config = {"mcpServers": {MCP_SERVER_NAME: server}}
         args = [self._cli_path]

@@ -57,6 +57,13 @@ def load_settings() -> Settings:
         )
 
     host = os.getenv("MCP_HOST", "127.0.0.1")
+    recommend_api_token = os.getenv("RECOMMEND_API_TOKEN") or None
+    # 이 PC 밖에서 닿는 주소로 열 때는 내부 토큰이 반드시 있어야 한다 (/recommend 는 요청마다 유료 API 를 부르고, /mcp 는 표준사전을 읽는다)
+    if transport == "streamable-http" and host not in ("127.0.0.1", "localhost", "::1") and not recommend_api_token:
+        raise RuntimeError(
+            f"MCP_HOST={host} 로 열려면 RECOMMEND_API_TOKEN 이 필요합니다. "
+            "jas-back 의 jas.mcp.token 과 같은 무작위 값을 넣어 주세요."
+        )
     port = int(os.getenv("MCP_PORT", "8000"))
     # CLI 가 붙을 MCP 주소. 0.0.0.0 으로 열어도 같은 컨테이너 안에서는 127.0.0.1 로 붙는다
     local_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
@@ -74,7 +81,7 @@ def load_settings() -> Settings:
         # 요청마다 CLI 프로세스가 하나씩 뜨므로 동시 실행 수 제한
         recommend_max_concurrency=int(os.getenv("RECOMMEND_MAX_CONCURRENCY", "3")),
         mcp_server_url=os.getenv("MCP_SERVER_URL") or f"http://{local_host}:{port}/mcp",
-        recommend_api_token=os.getenv("RECOMMEND_API_TOKEN") or None,
+        recommend_api_token=recommend_api_token,
         claude_auth=claude_auth,
         claude_cli_path=os.getenv("CLAUDE_CLI_PATH", "claude"),
     )

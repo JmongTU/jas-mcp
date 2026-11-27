@@ -254,3 +254,45 @@ def test_recommend_api_broken_json_is_400(monkeypatch):
     response = _post_recommend('{"koName": "고객번호", "projectId": 3}'.encode("cp949"))
 
     assert response.status_code == 400
+
+
+# ───────── 내부 토큰 (보안 점검 M2) ─────────
+
+@pytest.mark.parametrize("headers", [{"x-project-id": "3"}, {"x-project-id": "3", "x-internal-token": "wrong"}])
+def test_tools_refuse_without_internal_token(monkeypatch, headers):
+    fake = FakeDb({})
+    monkeypatch.setattr(db, "fetch_all", fake)
+    monkeypatch.setattr(server, "_recommend_api_token", "secret-token")
+
+    with pytest.raises(ToolError, match="인증 실패"):
+        server.find_existing_words("고객번호", FakeCtx(headers))
+    assert fake.calls == []
+
+
+def test_tools_accept_internal_token(monkeypatch):
+    monkeypatch.setattr(server, "_recommend_api_token", "secret-token")
+    assert server.project_id_of(FakeCtx({"x-project-id": "3", "X-Internal-Token": "secret-token"})) == 3
+
+
+def test_recommend_api_refuses_wrong_token(monkeypatch):
+    fake = FakeRecommender()
+    monkeypatch.setattr(server, "_recommender", fake)
+    monkeypatch.setattr(server, "_recommend_api_token", "secret-token")
+
+    response = _post_recommend({"koName": "고객번호", "projectId": 3})
+
+    assert response.status_code == 401
+    assert fake.calls == []
+
+
+def test_health_hides_db_error(monkeypatch):
+    def broken(sql, params):
+        raise RuntimeError("connection to host db.internal user jasuser failed")
+
+    monkeypatch.setattr(db, "fetch_all", broken)
+    request = Request({"type": "http", "method": "GET", "path": "/health", "headers": []})
+
+    response = anyio.run(server.health, request)
+
+    assert response.status_code == 503
+    assert json.loads(response.body) == {"status": "down", "db": "error"}
