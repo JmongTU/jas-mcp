@@ -1,3 +1,14 @@
+# 테스트 단계 (docker build --target test)
+FROM python:3.12-slim AS test
+ENV PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1
+WORKDIR /app
+COPY pyproject.toml README.md ./
+COPY src ./src
+COPY tests ./tests
+RUN pip install ".[dev]" && python -m pytest -q
+
+
+# 실행 이미지
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

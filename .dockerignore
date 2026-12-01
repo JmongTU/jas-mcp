@@ -1,6 +1,14 @@
 .venv
 .git
 .env
+.env.*
+!.env.example
 **/__pycache__
 .pytest_cache
-tests
+.claude
+.idea
+
+# tests 는 테스트 단계에서 씀
+Jenkinsfile
+Dockerfile
+.dockerignore
